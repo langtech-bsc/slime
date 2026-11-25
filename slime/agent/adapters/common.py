@@ -42,6 +42,14 @@ class Session:
 
 
 @dataclasses.dataclass
+class _History:
+    """What the model actually saw and produced on a sid's last turn (exact_history)."""
+
+    messages: list[dict]
+    tokens: list[int]
+
+
+@dataclasses.dataclass
 class Reply:
     """Output of an adapter's _build_reply, consumed by _run_turn.
 
@@ -147,8 +155,17 @@ class BaseAdapter:
         max_turns_per_sid: int | None = None,
         fork_threshold_tokens: int | None = None,
         debug_callback: Callable[..., None] | None = None,
+        exact_history: bool = False,
     ) -> None:
         self.tokenizer = tokenizer
+        # exact_history: when a request replays the sid's previous messages, its prompt is the
+        # previous turn's prompt + generated ids (as sampled, reasoning included) + only the new
+        # messages rendered. The context then never changes under the model: every turn extends
+        # the last one token for token (one training sample per run, full prefix-cache reuse)
+        # instead of a chat-template re-render that may strip reasoning or re-tokenize.
+        self.exact_history = exact_history
+        self._history: dict[str, _History] = {}
+        self._suffix_probe_cache: dict[str, tuple[list[int], int | None]] = {}
         self.sglang_url = sglang_url.rstrip("/") if isinstance(sglang_url, str) else sglang_url
         self.tool_parser = tool_parser
         self.reasoning_parser = reasoning_parser
@@ -224,6 +241,7 @@ class BaseAdapter:
     async def shutdown_session(self, sid: str, *, wait_timeout: float = 5.0) -> None:
         """Mark a sid closed and drain its in-flight turn tasks."""
         self.closed.add(sid)
+        self._history.pop(sid, None)
         tasks = [t for t in self.inflight.pop(sid, ()) if not t.done()]
         if not tasks:
             return
@@ -289,6 +307,71 @@ class BaseAdapter:
         self._sid_turn_count[sid] = prior + 1
         return None
 
+    # -- exact history (opt-in) -----------------------------------------------
+
+    def _prompt_ids(self, sid: str, translated: list[dict], tools_schema: list[dict] | None) -> list[int]:
+        """Token ids of this turn's prompt.
+
+        With exact_history and a request that extends the sid's previous messages, the
+        prompt is the previous prompt + its generated ids + the new non-assistant
+        messages rendered on their own. The client's echo of our last reply (if it sends
+        one) is not re-rendered: the ids we sampled stand for it. Anything else (first
+        turn, a client that edited or dropped earlier messages, an echoed assistant
+        turn we did not generate) falls back to rendering the whole list.
+        """
+        render = lambda: _render_token_ids(translated, self.tokenizer, tools=tools_schema)  # noqa: E731
+        hist = self._history.get(sid) if self.exact_history else None
+        if hist is None:
+            return render()
+        n = len(hist.messages)
+        if len(translated) <= n or translated[:n] != hist.messages:
+            return render()
+        new = translated[n:]
+        if new[0].get("role") == "assistant":
+            new = new[1:]  # the echo of the reply we generated
+        if not new or any(m.get("role") == "assistant" for m in new):
+            return render()
+        suffix = self._render_suffix(new, tools_schema, hist.tokens[-1] if hist.tokens else None)
+        return render() if suffix is None else hist.tokens + suffix
+
+    def _render_suffix(self, new: list[dict], tools_schema: list[dict] | None, last_id: int | None) -> list[int] | None:
+        """Ids that follow a finished assistant turn when ``new`` messages come next,
+        ending with the generation prompt: rendered against a fixed probe
+        conversation, cut right after the probe assistant's end-of-turn token. If the
+        last turn was cut (no end-of-turn token), that token is added first."""
+        tok = self.tokenizer
+        probe = [{"role": "user", "content": "probe"}, {"role": "assistant", "content": "probe"}]
+        before = _render_token_ids(probe, tok, tools=tools_schema, add_generation_prompt=False)
+        after = _render_token_ids(probe + new, tok, tools=tools_schema, add_generation_prompt=True)
+        if after[: len(before)] != before:
+            return None
+        end_id = self._end_of_turn_id(before)
+        if end_id is None:
+            return None
+        cut = len(before) - before[::-1].index(end_id)  # just after the probe reply's end token
+        suffix = before[cut:] + after[len(before) :]
+        return suffix if last_id == end_id else [end_id] + suffix
+
+    def _end_of_turn_id(self, rendered_probe: list[int]) -> int | None:
+        """The template's end-of-assistant-turn token: the first special token after the
+        probe reply text (e.g. <|im_end|>)."""
+        tok = self.tokenizer
+        special = set(getattr(tok, "all_special_ids", []) or [])
+        text_ids = tok.encode("probe", add_special_tokens=False)
+        ids = rendered_probe
+        # the last occurrence of the reply text, then the first special token after it
+        for start in range(len(ids) - len(text_ids), -1, -1):
+            if ids[start : start + len(text_ids)] == text_ids:
+                for t in ids[start + len(text_ids) :]:
+                    if t in special:
+                        return t
+                return None
+        return None
+
+    def _remember(self, sid: str, translated: list[dict], prompt_ids: list[int], output_ids: list[int]) -> None:
+        if self.exact_history and sid not in self.closed:
+            self._history[sid] = _History(messages=list(translated), tokens=list(prompt_ids) + list(output_ids))
+
     def _run_debug_callback(self, sid, translated, tools_schema, manager_message, turn) -> None:
         """Run the optional debug-only data dump callback; unset in production."""
         callback = self.debug_callback
@@ -322,9 +405,10 @@ class BaseAdapter:
         self.inflight.setdefault(sid, set()).add(task)
         try:
             translated, tools_schema = self._translate(body)
-            prompt_ids = _render_token_ids(translated, tok, tools=tools_schema, add_generation_prompt=True)
+            prompt_ids = self._prompt_ids(sid, translated, tools_schema)
 
             turn = await call_sglang_generate(prompt_ids, s, body, adapter=self, session_id=sid)
+            self._remember(sid, translated, prompt_ids, turn.output_ids)
 
             raw_output = tok.decode(turn.output_ids, skip_special_tokens=False) if turn.output_ids else ""
             parsed = parse_model_output(

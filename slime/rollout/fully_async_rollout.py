@@ -651,7 +651,10 @@ class AsyncRolloutWorker:
     async def _reward_sample_or_group(self, sample_or_group: Sample | list[Sample]) -> Sample | list[Sample]:
         async with self.reward_computation_tracker.measure_rm(sample_or_group):
             if isinstance(sample_or_group, list):
-                samples_need_reward = [sample for sample in sample_or_group if sample.reward is None]
+                # A custom generator may return several training segments (a list) for one
+                # attempt: reward the leaves.
+                leaves = [s for unit in sample_or_group for s in (unit if isinstance(unit, list) else [unit])]
+                samples_need_reward = [sample for sample in leaves if sample.reward is None]
                 if samples_need_reward:
                     with trace_span(samples_need_reward, "reward_model"):
                         rewards = await batched_async_rm(self.args, samples_need_reward)

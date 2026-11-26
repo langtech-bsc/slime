@@ -95,8 +95,9 @@ def test_fully_async_rollout_group_sort_key_handles_nested_segments():
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("group_rm", [False, True])
 @pytest.mark.parametrize("multi_turn", [False, True])
-def test_fully_async_publishes_pre_rewarded_attempts_without_flattening(monkeypatch, multi_turn):
+def test_fully_async_publishes_pre_rewarded_attempts_without_flattening(monkeypatch, multi_turn, group_rm):
     from slime.rollout import fully_async_rollout
 
     monkeypatch.setattr(fully_async_rollout, "GenerateState", _FakeGenerateState)
@@ -142,7 +143,7 @@ def test_fully_async_publishes_pre_rewarded_attempts_without_flattening(monkeypa
 
     async def run_case():
         worker = AsyncRolloutWorker(
-            _args(rollout_batch_size=1),
+            _args(rollout_batch_size=1, group_rm=group_rm),
             _FiniteDataSource(groups=1, group_size=2),
             generation_concurrency=2,
             reward_concurrency=2,

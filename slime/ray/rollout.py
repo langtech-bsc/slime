@@ -722,9 +722,10 @@ class RolloutManager:
             # set the same rollout_id on every sibling so the loss reducer counts
             # the rollout once instead of N times.
             _validate_rollout_id_annotated(data)
-            # flatten the data if it is a list of lists
-            while isinstance(data[0], list):
-                data = list(itertools.chain.from_iterable(data))
+            # Flatten nested lists at any position: a group can mix single samples with
+            # multi-sample units (an agent attempt returned as a list), and checking only the
+            # first entry left later lists unflattened.
+            data = flatten_samples(data)
 
         return data, metrics
 
@@ -967,6 +968,22 @@ class RolloutManager:
             else:
                 raise ValueError(f"Unsupported rollout data transport: {transport!r}")
         return rollout_data_refs
+
+
+def flatten_samples(data) -> list[Sample]:
+    """Every Sample of an arbitrarily nested list, in order."""
+    out: list[Sample] = []
+    end = object()
+    stack = [iter(data)]
+    while stack:
+        item = next(stack[-1], end)
+        if item is end:
+            stack.pop()
+        elif isinstance(item, list):
+            stack.append(iter(item))
+        else:
+            out.append(item)
+    return out
 
 
 def _validate_rollout_id_annotated(node, depth=0):

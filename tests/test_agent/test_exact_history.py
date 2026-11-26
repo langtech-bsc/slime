@@ -127,3 +127,40 @@ def test_exact_turns_make_one_training_sample():
     samples = mgr.get_trajectory("s", base_sample=Sample(index=0))
     assert len(samples) == 1
     assert sum(samples[0].loss_mask) == sum(len(tok.encode(f"think{i} </think> act{i}<|im_end|>")) for i in range(4))
+
+
+def test_dropped_reply_branches_merge_into_one_sample():
+    """mini-swe-agent drops a rejected reply from its messages: the message tree branches, but the
+    tokens still extend, so merge_prefix_samples returns one sample training both replies."""
+    from slime.agent.adapters.common import merge_prefix_samples
+
+    tok = ChatMLTokenizer()
+    ad = OpenAIAdapter(tokenizer=tok, sglang_url="http://x", exact_history=True)
+    mgr = TrajectoryManager()
+    msgs = [{"role": "user", "content": "task"}]
+    p1, o1 = _turn(ad, "s", msgs, "bad two actions")
+    mgr.record_turn("s", turn=TurnRecord(p1, o1, "stop", [-0.1] * len(o1)), prompt_messages=msgs,
+                    response_message={"role": "assistant", "content": "bad two actions"})
+    msgs2 = msgs + [{"role": "user", "content": "format error"}]  # rejected reply left out
+    p2, o2 = _turn(ad, "s", msgs2, "good action")
+    mgr.record_turn("s", turn=TurnRecord(p2, o2, "stop", [-0.2] * len(o2)), prompt_messages=msgs2,
+                    response_message={"role": "assistant", "content": "good action"})
+    samples = mgr.get_trajectory("s", base_sample=Sample(index=0))
+    assert len(samples) == 2  # the message tree alone gives two segments
+
+    merged = merge_prefix_samples(samples)
+    assert merged is not None
+    assert merged.tokens == p2 + o2
+    assert sum(merged.loss_mask) == len(o1) + len(o2)  # both sampled replies trained
+    start = len(merged.tokens) - merged.response_length
+    trained = [merged.tokens[start + j] for j, m in enumerate(merged.loss_mask) if m]
+    assert trained == o1 + o2
+    assert sorted(set(merged.rollout_log_probs) - {0.0}) == [-0.2, -0.1]
+
+
+def test_merge_refuses_non_prefix_segments():
+    from slime.agent.adapters.common import merge_prefix_samples
+
+    a = Sample(index=0, tokens=[1, 2, 3], response_length=1, loss_mask=[1], rollout_log_probs=[-0.1])
+    b = Sample(index=0, tokens=[1, 9, 3, 4], response_length=2, loss_mask=[0, 1], rollout_log_probs=[0.0, -0.1])
+    assert merge_prefix_samples([a, b]) is None

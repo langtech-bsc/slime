@@ -67,7 +67,8 @@ def _thc_probe(phase: str, rollout_id: int, rollout_data, num_microbatches) -> N
         "num_microbatches": [int(n) for n in num_microbatches],
     }
     torch.cuda.reset_peak_memory_stats()
-    print("THC_PROBE " + json.dumps(record), flush=True)
+    # logger, not print: Ray forwards logging to the driver (trainer.out); actor stdout may not reach it.
+    logger.info("THC_PROBE " + json.dumps(record))
 
 
 class MegatronTrainRayActor(TrainRayActor):

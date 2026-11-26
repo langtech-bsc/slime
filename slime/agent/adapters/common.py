@@ -131,6 +131,44 @@ def manager_finish_reason(tool_uses: list[dict], raw_finish: str) -> str:
     return "tool_calls" if tool_uses else (raw_finish or "stop")
 
 
+_PER_RESPONSE_TOKEN_FIELDS = ("rollout_top_p_token_ids", "rollout_routed_experts", "teacher_log_probs")
+
+
+def merge_prefix_samples(samples: list) -> Any:
+    """One sample from an attempt's segments whose tokens form a prefix chain, else None.
+
+    With exact_history every turn extends the tokens the model saw and sampled, but the trajectory
+    tree is keyed by the agent's messages: an agent that drops a rejected reply from its history
+    opens a new branch, so one attempt comes back as several samples, each a token prefix of the
+    next. The merge keeps the longest token sequence and trains every position that any segment
+    trains (the dropped replies included), with that segment's rollout log-prob.
+    """
+    ordered = sorted(samples, key=lambda x: len(x.tokens or []))
+    for a, b in zip(ordered, ordered[1:], strict=False):
+        if list(b.tokens[: len(a.tokens)]) != list(a.tokens):
+            return None
+    for x in ordered:
+        if any(getattr(x, f, None) is not None for f in _PER_RESPONSE_TOKEN_FIELDS):
+            return None
+    final = ordered[-1]
+    n = len(final.tokens)
+    start = min(len(x.tokens) - int(x.response_length or 0) for x in ordered)
+    mask = [0] * (n - start)
+    logp = [0.0] * (n - start)
+    for x in ordered:
+        x_start = len(x.tokens) - int(x.response_length or 0)
+        x_mask = x.loss_mask or [1] * int(x.response_length or 0)
+        x_logp = x.rollout_log_probs or [0.0] * len(x_mask)
+        for j, (m, lp) in enumerate(zip(x_mask, x_logp, strict=False)):
+            if m:
+                mask[x_start + j - start] = 1
+                logp[x_start + j - start] = lp
+    final.response_length = n - start
+    final.loss_mask = mask
+    final.rollout_log_probs = logp
+    return final
+
+
 class BaseAdapter:
     """Base HTTP adapter: session lifecycle plus the shared one-turn pipeline.
 
@@ -275,6 +313,11 @@ class BaseAdapter:
             reward=reward,
             extra_metadata=extra_metadata,
         )
+        if self.exact_history and len(samples) > 1:
+            merged = merge_prefix_samples(samples)
+            if merged is not None:
+                merged.reward = reward
+                samples = [merged]
         for s in samples:
             rlen = int(s.response_length or 0)
             s.response = (

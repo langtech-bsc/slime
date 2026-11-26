@@ -634,7 +634,7 @@ def train_one_step(
         # Update parameters.
         update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
         torch.cuda.synchronize()
-        print(
+        logger.info(
             "THC_PROBE "
             + json.dumps(
                 {
@@ -649,7 +649,6 @@ def train_one_step(
                     "num_microbatches": int(num_microbatches),
                 }
             ),
-            flush=True,
         )
 
         # Update learning rate. Use the per-step global_batch_size when dynamic

@@ -5,7 +5,7 @@ import logging
 import uuid
 from argparse import Namespace
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from typing import Any
 
 import numpy as np
@@ -79,6 +79,36 @@ def get_model_url(args: Namespace, model_name: str, endpoint: str = "/generate")
         ip, port = routers[model_name]
         return f"http://{ip}:{port}{endpoint}"
     return f"http://{args.sglang_router_ip}:{args.sglang_router_port}{endpoint}"
+
+
+def _request_scoped(args: Namespace) -> bool:
+    return getattr(args, "sglang_concurrency_scope", "sample") == "request"
+
+
+@asynccontextmanager
+async def _concurrency_slot(semaphore: asyncio.Semaphore):
+    """Hold one of the sglang_server_concurrency x engines slots; the wait counts as its own state."""
+    with slot_state("concurrency_wait"):
+        await semaphore.__aenter__()
+    try:
+        yield
+    finally:
+        await semaphore.__aexit__(None, None, None)
+
+
+@asynccontextmanager
+async def _no_slot():
+    yield
+
+
+@asynccontextmanager
+async def engine_request_slot(args: Namespace):
+    """Wrap one SGLang request: takes a concurrency slot when ``--sglang-concurrency-scope request``."""
+    if _request_scoped(args):
+        async with _concurrency_slot(GenerateState(args).semaphore):
+            yield
+    else:
+        yield
 
 
 class GenerateState(metaclass=SingletonMeta):
@@ -230,8 +260,9 @@ async def generate(args: Namespace, sample: Sample, sampling_params: dict[str, A
             headers = {"X-SMG-Routing-Key": sample.session_id}
 
     with trace_span(sample, "sglang_generate", attrs={"max_new_tokens": sampling_params["max_new_tokens"]}) as span:
-        with slot_state("engine"):
-            output = await post(url, payload, headers=headers)
+        async with engine_request_slot(args):
+            with slot_state("engine"):
+                output = await post(url, payload, headers=headers)
         span.update(build_sglang_meta_trace_attrs(output["meta_info"]))
 
     if "output_token_logprobs" in output["meta_info"]:
@@ -284,7 +315,7 @@ async def generate_sample_only(
     state = GenerateState(args)
 
     # generate
-    async with state.semaphore:
+    async with _concurrency_slot(state.semaphore) if not _request_scoped(args) else _no_slot():
         if state.aborted:
             sample.status = Sample.Status.ABORTED
             return sample

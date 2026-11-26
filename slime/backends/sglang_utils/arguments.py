@@ -39,6 +39,17 @@ def add_sglang_arguments(parser):
     parser = add_sglang_router_arguments(parser)
     parser.set_defaults(router_balance_abs_threshold=10, router_balance_rel_threshold=1.2)
     parser.add_argument("--sglang-server-concurrency", type=int, default=512)
+    parser.add_argument(
+        "--sglang-concurrency-scope",
+        choices=["sample", "request"],
+        default="sample",
+        help=(
+            "What the sglang_server_concurrency x engines cap counts. 'sample': a whole generate call "
+            "(custom generate functions hold a slot through tool, environment and external-service "
+            "time). 'request': only the SGLang /generate requests made through slime, so samples "
+            "waiting on tools or external services do not keep requests off the engines."
+        ),
+    )
 
     old_add_argument = parser.add_argument
 
@@ -153,6 +164,17 @@ def add_external_sglang_arguments(parser):
     parser = add_sglang_router_arguments(parser)
     parser.set_defaults(router_balance_abs_threshold=10, router_balance_rel_threshold=1.2)
     parser.add_argument("--sglang-server-concurrency", type=int, default=512)
+    parser.add_argument(
+        "--sglang-concurrency-scope",
+        choices=["sample", "request"],
+        default="sample",
+        help=(
+            "What the sglang_server_concurrency x engines cap counts. 'sample': a whole generate call "
+            "(custom generate functions hold a slot through tool, environment and external-service "
+            "time). 'request': only the SGLang /generate requests made through slime, so samples "
+            "waiting on tools or external services do not keep requests off the engines."
+        ),
+    )
     parser.add_argument("--sglang-data-parallel-size", type=int, default=1)
     parser.add_argument("--sglang-pipeline-parallel-size", type=int, default=1)
     parser.add_argument("--sglang-expert-parallel-size", type=int, default=1)

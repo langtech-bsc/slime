@@ -36,7 +36,12 @@ import logging
 from argparse import Namespace
 from typing import Any
 
-from slime.rollout.sglang_rollout import GenerateState, _prepare_prompt_ids, clamp_sampling_params_for_sample
+from slime.rollout.sglang_rollout import (
+    GenerateState,
+    _prepare_prompt_ids,
+    clamp_sampling_params_for_sample,
+    engine_request_slot,
+)
 from slime.utils import http_utils
 from slime.utils.degeneration import detect_degenerate_response, mark_degenerate_response
 from slime.utils.processing_utils import encode_image_for_rollout_engine
@@ -126,7 +131,7 @@ async def generate_streaming(args: Namespace, sample: Sample, sampling_params: d
     with trace_span(
         sample, "sglang_generate_stream", attrs={"max_new_tokens": sampling_params["max_new_tokens"]}
     ) as span:
-        async with client.stream("POST", url, json=payload, headers=headers) as response:
+        async with engine_request_slot(args), client.stream("POST", url, json=payload, headers=headers) as response:
             response.raise_for_status()
             async for raw_line in response.aiter_lines():
                 if not raw_line or not raw_line.startswith("data:"):

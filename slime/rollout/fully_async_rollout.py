@@ -37,6 +37,7 @@ import threading
 import time
 import uuid
 
+from slime.utils.slot_states import format_snapshot as format_slot_states
 from slime.rollout.base_types import RolloutFnTrainOutput
 from slime.rollout.fully_async_backpressure import (
     AdaptiveBackpressureController,
@@ -788,6 +789,7 @@ class AsyncRolloutWorker:
             f"response_tokens={response_token_summary} "
             f"output_queue_groups={self.training_output_queue.group_count()} active_generation={len(active_generation)} "
             f"pending_generation_samples={len(pending_generation)} "
+            f"slot_states={format_slot_states()} "
             f"inference_active_groups={self.metrics.inference_active_groups} "
             f"inference_limit_groups={self.max_inference_groups} "
             f"reward_serving_groups={self.metrics.reward_active_groups} "

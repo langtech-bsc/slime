@@ -508,6 +508,89 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 help="Stop streaming rollout generation client-side when degeneration is detected.",
             )
             parser.add_argument(
+                "--rollout-early-stop-enable",
+                action="store_true",
+                default=False,
+                help=(
+                    "Stop degenerate rollouts while they generate (slime.utils.early_stop): the SGLang "
+                    "request is aborted, the tokens and log-probs so far are kept, the sample becomes "
+                    "TRUNCATED and metadata['early_stop'] records the rule. Runs in the streaming generate "
+                    "(slime.rollout.sglang_streaming_rollout), which the default generate switches to."
+                ),
+            )
+            parser.add_argument(
+                "--rollout-early-stop-rules",
+                type=str,
+                nargs="+",
+                choices=["R1c", "R2"],
+                default=["R1c", "R2"],
+                help="Early-stop rules: R1c verbatim n-gram repetition, R2 low log-prob answer after the think end.",
+            )
+            parser.add_argument(
+                "--rollout-early-stop-check-interval",
+                type=int,
+                default=256,
+                help="Evaluate the rules at response lengths that are multiples of this.",
+            )
+            parser.add_argument(
+                "--rollout-early-stop-repetition-ngram",
+                type=int,
+                default=8,
+                help="R1c: token n-gram size.",
+            )
+            parser.add_argument(
+                "--rollout-early-stop-repetition-window",
+                type=int,
+                default=1024,
+                help="R1c: number of most recent response tokens whose n-grams are counted.",
+            )
+            parser.add_argument(
+                "--rollout-early-stop-repetition-min-tokens",
+                type=int,
+                default=1024,
+                help="R1c: minimum response length before the rule is checked.",
+            )
+            parser.add_argument(
+                "--rollout-early-stop-repetition-threshold",
+                type=float,
+                default=0.6,
+                help="R1c: stop when 1 - unique/total n-grams in the window is at least this.",
+            )
+            parser.add_argument(
+                "--rollout-early-stop-think-end-token",
+                type=str,
+                default="</think>",
+                help="R2: the token that closes the reasoning block (its id is read from the tokenizer).",
+            )
+            parser.add_argument(
+                "--rollout-early-stop-answer-min-tokens",
+                type=int,
+                default=256,
+                help="R2: minimum number of tokens after the think end before the rule is checked.",
+            )
+            parser.add_argument(
+                "--rollout-early-stop-answer-logprob-window",
+                type=int,
+                default=256,
+                help="R2: number of most recent answer tokens whose rollout log-probs are averaged.",
+            )
+            parser.add_argument(
+                "--rollout-early-stop-answer-logprob-threshold",
+                type=float,
+                default=-2.5,
+                help="R2: stop when the mean rollout log-prob of the window is below this.",
+            )
+            parser.add_argument(
+                "--rollout-early-stop-metric-keys",
+                type=str,
+                nargs="*",
+                default=["dataset_name", "reward_family"],
+                help=(
+                    "Sample metadata keys (first one present wins) that group the per-rollout early-stop "
+                    "counts (early_stop/<rule>/<value>_count)."
+                ),
+            )
+            parser.add_argument(
                 "--rollout-degeneration-penalty",
                 type=float,
                 default=0.5,

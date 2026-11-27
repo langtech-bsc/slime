@@ -31,6 +31,7 @@ never from ``output_ids``:
   past the ones already applied, which survives dropped and repeated chunks.
 """
 
+import asyncio
 import json
 import logging
 from argparse import Namespace
@@ -41,9 +42,17 @@ from slime.rollout.sglang_rollout import (
     _prepare_prompt_ids,
     clamp_sampling_params_for_sample,
     engine_request_slot,
+    get_engine_worker_urls,
 )
 from slime.utils import http_utils
 from slime.utils.degeneration import detect_degenerate_response, mark_degenerate_response
+from slime.utils.early_stop import (
+    EarlyStopDetector,
+    EarlyStopHit,
+    early_stop_config_from_args,
+    mark_early_stop,
+    response_tokens_of,
+)
 from slime.utils.processing_utils import encode_image_for_rollout_engine
 from slime.utils.trace_utils import build_sglang_meta_trace_attrs, trace_span
 from slime.utils.types import Sample
@@ -55,19 +64,48 @@ try:
 except ImportError:  # pragma: no cover - orjson ships with the runtime images
     _loads = json.loads
 
-__all__ = ["DELTA_STREAM_MARKER", "generate_streaming"]
+__all__ = ["DELTA_STREAM_MARKER", "abort_engine_request", "generate_streaming"]
 
 logger = logging.getLogger(__name__)
 
 DELTA_STREAM_MARKER = "rl_delta_stream"
 STREAM_TOKEN_MISMATCH_KEY = "stream_token_mismatch"
+ABORT_REQUEST_TIMEOUT_S = 5.0
 
 
-async def generate_streaming(args: Namespace, sample: Sample, sampling_params: dict[str, Any]) -> Sample:
+async def abort_engine_request(args: Namespace, rid: str) -> int:
+    """Abort one request by id on every engine behind the router (only its owner knows the id;
+    the others ignore it). Closing the stream alone leaves the engine generating until SGLang
+    notices the disconnect. Returns the number of engines that acknowledged."""
+    client = http_utils.get_stream_client()
+    try:
+        urls = await get_engine_worker_urls(args)
+    except Exception as error:  # noqa: BLE001
+        logger.warning("early stop: could not list the engines to abort rid=%s: %s", rid, error)
+        return 0
+
+    async def abort_one(url: str) -> bool:
+        try:
+            response = await client.post(f"{url}/abort_request", json={"rid": rid}, timeout=ABORT_REQUEST_TIMEOUT_S)
+            return response.status_code == 200
+        except Exception as error:  # noqa: BLE001
+            logger.warning("early stop: abort of rid=%s on %s failed: %s", rid, url, error)
+            return False
+
+    return sum(await asyncio.gather(*(abort_one(url) for url in urls)))
+
+
+async def generate_streaming(
+    args: Namespace, sample: Sample, sampling_params: dict[str, Any], *, early_stop: bool | None = None
+) -> Sample:
     """Streaming counterpart to :func:`slime.rollout.sglang_rollout.generate`.
 
     Writes the cumulative state from each SSE chunk onto ``sample`` so an
     abort that cuts the stream still leaves a coherent partial sample behind.
+
+    ``early_stop`` (default ``--rollout-early-stop-enable``) runs
+    :class:`slime.utils.early_stop.EarlyStopDetector` on the response as it grows; on a hit
+    the request is aborted on the engine, the sample keeps what it has and ends TRUNCATED.
     """
     if args.ci_test:
         assert isinstance(sample.prompt, str)
@@ -128,6 +166,15 @@ async def generate_streaming(args: Namespace, sample: Sample, sampling_params: d
     client = http_utils.get_stream_client()
     assert client is not None, "http client not initialized; call init_http_client first"
 
+    if early_stop is None:
+        early_stop = bool(getattr(args, "rollout_early_stop_enable", False))
+    detector = (
+        EarlyStopDetector(early_stop_config_from_args(args, state.tokenizer), sample.response_length)
+        if early_stop
+        else None
+    )
+    early_stop_hit: EarlyStopHit | None = None
+
     with trace_span(
         sample, "sglang_generate_stream", attrs={"max_new_tokens": sampling_params["max_new_tokens"]}
     ) as span:
@@ -187,6 +234,17 @@ async def generate_streaming(args: Namespace, sample: Sample, sampling_params: d
                         completion_tokens,
                     )
 
+                # A response that ended on its own (stop or length) is left as it is.
+                finish_type = (meta.get("finish_reason") or {}).get("type") if finished else None
+                if (
+                    detector is not None
+                    and finish_type not in ("stop", "length")
+                    and detector.due(sample.response_length)
+                ):
+                    early_stop_hit = detector.update(response_tokens_of(sample), sample.rollout_log_probs)
+                    if early_stop_hit is not None:
+                        break
+
                 if getattr(args, "rollout_degeneration_detection_enable", False):
                     signal = detect_degenerate_response(sample.response)
                     if signal.detected:
@@ -198,8 +256,28 @@ async def generate_streaming(args: Namespace, sample: Sample, sampling_params: d
                 if state.aborted:
                     break
 
+            if early_stop_hit is not None and not last_meta_info.get("finish_reason") and last_meta_info.get("id"):
+                # Still running on the engine: free its KV now, inside the request slot.
+                await abort_engine_request(args, str(last_meta_info["id"]))
+
         if last_meta_info.get("finish_reason"):
             span.update(build_sglang_meta_trace_attrs(last_meta_info))
+
+    if early_stop_hit is not None:
+        # Final whatever the stream or a weight-update abort said: a degenerate sample is not
+        # resumed. Scored like a sample cut at the length cap and kept in the loss.
+        mark_early_stop(sample, early_stop_hit)
+        logger.info(
+            "early stop: sample index=%s rule=%s at_token=%d value=%.3f",
+            sample.index,
+            early_stop_hit.rule,
+            early_stop_hit.at_token,
+            early_stop_hit.value,
+        )
+        sample.status = Sample.Status.TRUNCATED
+        if not last_meta_info.get("finish_reason") and "weight_version" in last_meta_info:
+            sample.weight_versions.append(last_meta_info["weight_version"])
+        return sample
 
     if state.aborted and not last_meta_info.get("finish_reason"):
         sample.status = Sample.Status.ABORTED

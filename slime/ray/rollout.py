@@ -35,6 +35,7 @@ from slime.utils.logging_utils import configure_logger, init_tracking
 from slime.utils.metric_utils import compute_pass_rate, compute_rollout_step, compute_statistics, dict_add_prefix
 from slime.utils.misc import Box, group_by, load_function
 from slime.utils.rollout_dump_utils import AsyncRolloutDumper, RolloutDumpJob, load_rollout_dump, resolve_rollout_dump_load_path
+from slime.utils.early_stop import compute_early_stop_metrics
 from slime.utils.degeneration import (
     degeneration_signal_from_metadata,
     detect_degenerate_response,
@@ -1660,6 +1661,7 @@ def compute_metrics_from_samples(args, samples):
         [int(signal.reason in {"top_char_fraction", "max_char_run"}) for signal in degeneration_signals]
     ).item()
     log_dict["truncated_ratio"] = np.mean([int(s.status == Sample.Status.TRUNCATED) for s in samples]).item()
+    log_dict |= compute_early_stop_metrics(samples, getattr(args, "rollout_early_stop_metric_keys", None) or ())
     return log_dict
 
 

@@ -331,6 +331,11 @@ async def generate_sample_only(
                     sample = await custom_generate_func(args, sample, sampling_params, evaluation=evaluation)
                 else:
                     sample = await custom_generate_func(args, sample, sampling_params)
+            elif getattr(args, "rollout_early_stop_enable", False):
+                # Early stop reads the response while it streams.
+                from slime.rollout.sglang_streaming_rollout import generate_streaming
+
+                sample = await generate_streaming(args, sample, sampling_params)
             else:
                 sample = await generate(args, sample, sampling_params)
 
@@ -419,6 +424,15 @@ async def generate_and_rm_group(
     return group
 
 
+async def get_engine_worker_urls(args: Namespace) -> list[str]:
+    """The SGLang engine URLs behind the router."""
+    if parse(sglang_router.__version__) <= parse("0.2.1"):
+        response = await get(f"http://{args.sglang_router_ip}:{args.sglang_router_port}/list_workers")
+        return response["urls"]
+    response = await get(f"http://{args.sglang_router_ip}:{args.sglang_router_port}/workers")
+    return [worker["url"] for worker in response["workers"]]
+
+
 async def abort(args: Namespace, rollout_id: int) -> list[list[Sample]]:
     aborted_samples = []
 
@@ -426,14 +440,7 @@ async def abort(args: Namespace, rollout_id: int) -> list[list[Sample]]:
     assert not state.aborted
     state.aborted = True
 
-    if parse(sglang_router.__version__) <= parse("0.2.1"):
-        response = await get(f"http://{args.sglang_router_ip}:{args.sglang_router_port}/list_workers")
-        urls = response["urls"]
-    else:
-        response = await get(f"http://{args.sglang_router_ip}:{args.sglang_router_port}/workers")
-        urls = [worker["url"] for worker in response["workers"]]
-
-    await abort_servers_until_idle(urls)
+    await abort_servers_until_idle(await get_engine_worker_urls(args))
 
     # make sure all the pending tasks are finished
     count = 0

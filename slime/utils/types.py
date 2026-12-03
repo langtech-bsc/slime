@@ -124,6 +124,11 @@ class Sample:
     rollout_top_p_token_ids: list[int] | torch.Tensor | None = None
     rollout_top_p_token_offsets: list[int] | torch.Tensor | None = None
     rollout_routed_experts: list[list[int]] | torch.Tensor | None = None  # Routed experts from rollout engine
+    # Sampler top-k per response token for score centering (--score-centering): chunks of
+    # (ids int32 [n, K], log_probs float32 [n, K]) in response order.  Positions without sampler data
+    # (tool/env tokens, engines that did not return it) hold ids 0 and log-prob -inf.  Kept as chunks so
+    # streaming appends stay O(1); ``rollout_topk()`` joins them.
+    rollout_topk_chunks: list[tuple[torch.Tensor, torch.Tensor]] | None = None
     remove_sample: bool = False
     teacher_log_probs: list[float] | None = None  # Log probabilities from teacher model for OPD
 
@@ -260,9 +265,14 @@ class Sample:
         meta_info: dict | None = None,
         text: str | None = None,
         update_terminal_info: bool = True,
+        topk: tuple[torch.Tensor, torch.Tensor] | None = None,
     ):
         """
         Append response-side tokens and keep training metadata aligned.
+
+        ``topk`` is the sampler's ``(ids [n, K], log_probs [n, K])`` for the new tokens (score centering).
+        Once any tokens carry it, every other appended token (tool/env text, or a turn from an engine that
+        returned none) gets a missing row, so the payload always spans the whole response.
 
         Model-generated tokens should pass ``trainable=True`` plus SGLang
         ``meta_info`` and log probabilities. Tool/environment tokens should pass
@@ -301,6 +311,11 @@ class Sample:
                 self.rollout_log_probs = [0.0] * previous_response_length
             self.rollout_log_probs += log_probs
 
+        if tokens:
+            self._append_topk(topk, len(tokens), previous_response_length)
+        elif topk is not None and topk[0].numel():
+            raise ValueError("top-k payload given without response tokens.")
+
         should_pad_top_p = bool(tokens and not trainable)
         if meta_info is not None or should_pad_top_p:
             self._apply_meta_info(
@@ -312,6 +327,44 @@ class Sample:
             )
 
         self._validate_response_metadata_lengths()
+
+    def _append_topk(self, topk: tuple[torch.Tensor, torch.Tensor] | None, count: int, previous_length: int) -> None:
+        from slime.utils.score_centering import missing_topk
+
+        if topk is not None:
+            ids, log_probs = topk
+            if ids.shape != log_probs.shape or ids.ndim != 2 or ids.size(0) != count:
+                raise ValueError(
+                    f"top-k payload shapes {tuple(ids.shape)}/{tuple(log_probs.shape)} do not match {count} new tokens."
+                )
+        elif self.rollout_topk_chunks is None:
+            return
+        k = self.rollout_topk_chunks[0][0].size(-1) if self.rollout_topk_chunks else None
+        if topk is None:
+            topk = missing_topk(count, k)
+        elif k is not None and topk[0].size(-1) != k:
+            raise ValueError(f"top-k width changed within a sample: {k} -> {topk[0].size(-1)}.")
+        if self.rollout_topk_chunks is None:
+            self.rollout_topk_chunks = []
+            if previous_length:
+                self.rollout_topk_chunks.append(missing_topk(previous_length, topk[0].size(-1)))
+        self.rollout_topk_chunks.append(topk)
+
+    def rollout_topk(self, k: int | None = None) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Joined ``(ids [response_length, K], log_probs [response_length, K])``.
+
+        Returns ``None`` when no sampler top-k was recorded, unless ``k`` is given: then a sample without it
+        gets missing rows (the correction is a no-op on it).
+        """
+        from slime.utils.score_centering import missing_topk
+
+        if not self.rollout_topk_chunks:
+            return None if k is None else missing_topk(int(self.response_length or 0), k)
+        if len(self.rollout_topk_chunks) > 1:
+            ids = torch.cat([c[0] for c in self.rollout_topk_chunks], dim=0)
+            log_probs = torch.cat([c[1] for c in self.rollout_topk_chunks], dim=0)
+            self.rollout_topk_chunks = [(ids, log_probs)]
+        return self.rollout_topk_chunks[0]
 
     def reset_generation_state(self) -> None:
         """Clear generated response state before retrying a sample."""
@@ -325,6 +378,7 @@ class Sample:
         self.rollout_log_probs = None
         self.rollout_top_p_token_ids = None
         self.rollout_top_p_token_offsets = None
+        self.rollout_topk_chunks = None
         self.rollout_routed_experts = None
         self.remove_sample = False
         self.teacher_log_probs = None
@@ -413,6 +467,11 @@ class Sample:
             raise ValueError(
                 f"rollout_log_probs length {len(self.rollout_log_probs)} != response_length {self.response_length}"
             )
+
+        if self.rollout_topk_chunks is not None:
+            topk_rows = sum(chunk[0].size(0) for chunk in self.rollout_topk_chunks)
+            if topk_rows != self.response_length:
+                raise ValueError(f"rollout top-k rows {topk_rows} != response_length {self.response_length}")
 
         if self.rollout_top_p_token_ids is None and self.rollout_top_p_token_offsets is None:
             return

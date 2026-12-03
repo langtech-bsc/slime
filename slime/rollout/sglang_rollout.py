@@ -5,7 +5,7 @@ import logging
 import uuid
 from argparse import Namespace
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from typing import Any
 
 import numpy as np
@@ -13,6 +13,7 @@ import sglang_router
 from packaging.version import parse
 from tqdm import tqdm
 
+from slime.utils.slot_states import slot_state
 from slime.backends.sglang_utils.server_control import abort_servers_until_idle
 from slime.rollout.base_types import RolloutFnEvalOutput, RolloutFnTrainOutput
 from slime.rollout.filter_hub.base_types import MetricGatherer, call_dynamic_filter
@@ -21,6 +22,7 @@ from slime.utils.data import Dataset
 from slime.utils.eval_config import EvalDatasetConfig
 from slime.utils.http_utils import get, get_rollout_num_engines, post
 from slime.utils.misc import SingletonMeta, load_function
+from slime.utils.score_centering import requested_topk, topk_from_output_top_logprobs
 from slime.utils.processing_utils import (
     build_processor_kwargs,
     encode_image_for_rollout_engine,
@@ -78,6 +80,36 @@ def get_model_url(args: Namespace, model_name: str, endpoint: str = "/generate")
         ip, port = routers[model_name]
         return f"http://{ip}:{port}{endpoint}"
     return f"http://{args.sglang_router_ip}:{args.sglang_router_port}{endpoint}"
+
+
+def _request_scoped(args: Namespace) -> bool:
+    return getattr(args, "sglang_concurrency_scope", "sample") == "request"
+
+
+@asynccontextmanager
+async def _concurrency_slot(semaphore: asyncio.Semaphore):
+    """Hold one of the sglang_server_concurrency x engines slots; the wait counts as its own state."""
+    with slot_state("concurrency_wait"):
+        await semaphore.__aenter__()
+    try:
+        yield
+    finally:
+        await semaphore.__aexit__(None, None, None)
+
+
+@asynccontextmanager
+async def _no_slot():
+    yield
+
+
+@asynccontextmanager
+async def engine_request_slot(args: Namespace):
+    """Wrap one SGLang request: takes a concurrency slot when ``--sglang-concurrency-scope request``."""
+    if _request_scoped(args):
+        async with _concurrency_slot(GenerateState(args).semaphore):
+            yield
+    else:
+        yield
 
 
 class GenerateState(metaclass=SingletonMeta):
@@ -210,6 +242,10 @@ async def generate(args: Namespace, sample: Sample, sampling_params: dict[str, A
     if args.use_rollout_routing_replay:
         payload["return_routed_experts"] = True
 
+    score_centering_k = requested_topk(args)
+    if score_centering_k is not None:
+        payload["top_logprobs_num"] = score_centering_k
+
     images = sample.multimodal_inputs.get("images") if sample.multimodal_inputs else None
     if images:
         payload["image_data"] = [encode_image_for_rollout_engine(image) for image in images]
@@ -229,7 +265,9 @@ async def generate(args: Namespace, sample: Sample, sampling_params: dict[str, A
             headers = {"X-SMG-Routing-Key": sample.session_id}
 
     with trace_span(sample, "sglang_generate", attrs={"max_new_tokens": sampling_params["max_new_tokens"]}) as span:
-        output = await post(url, payload, headers=headers)
+        async with engine_request_slot(args):
+            with slot_state("engine"):
+                output = await post(url, payload, headers=headers)
         span.update(build_sglang_meta_trace_attrs(output["meta_info"]))
 
     if "output_token_logprobs" in output["meta_info"]:
@@ -238,6 +276,15 @@ async def generate(args: Namespace, sample: Sample, sampling_params: dict[str, A
     else:
         new_response_tokens, new_response_log_probs = [], []
 
+    new_topk = None
+    if score_centering_k is not None and new_response_tokens:
+        new_topk = topk_from_output_top_logprobs(output["meta_info"].get("output_top_logprobs"), score_centering_k)
+        if new_topk[0].size(0) != len(new_response_tokens):
+            raise ValueError(
+                f"SGLang returned {new_topk[0].size(0)} output_top_logprobs rows for "
+                f"{len(new_response_tokens)} tokens (sample index={sample.index})."
+            )
+
     sample.append_response_tokens(
         args,
         tokens=new_response_tokens,
@@ -245,6 +292,7 @@ async def generate(args: Namespace, sample: Sample, sampling_params: dict[str, A
         trainable=True,
         meta_info=output["meta_info"],
         text=output["text"],
+        topk=new_topk,
     )
 
     if rollout_max_response_len is not None and sample.response_length > rollout_max_response_len:
@@ -282,7 +330,7 @@ async def generate_sample_only(
     state = GenerateState(args)
 
     # generate
-    async with state.semaphore:
+    async with _concurrency_slot(state.semaphore) if not _request_scoped(args) else _no_slot():
         if state.aborted:
             sample.status = Sample.Status.ABORTED
             return sample
@@ -298,6 +346,11 @@ async def generate_sample_only(
                     sample = await custom_generate_func(args, sample, sampling_params, evaluation=evaluation)
                 else:
                     sample = await custom_generate_func(args, sample, sampling_params)
+            elif getattr(args, "rollout_early_stop_enable", False):
+                # Early stop reads the response while it streams.
+                from slime.rollout.sglang_streaming_rollout import generate_streaming
+
+                sample = await generate_streaming(args, sample, sampling_params)
             else:
                 sample = await generate(args, sample, sampling_params)
 
@@ -386,6 +439,15 @@ async def generate_and_rm_group(
     return group
 
 
+async def get_engine_worker_urls(args: Namespace) -> list[str]:
+    """The SGLang engine URLs behind the router."""
+    if parse(sglang_router.__version__) <= parse("0.2.1"):
+        response = await get(f"http://{args.sglang_router_ip}:{args.sglang_router_port}/list_workers")
+        return response["urls"]
+    response = await get(f"http://{args.sglang_router_ip}:{args.sglang_router_port}/workers")
+    return [worker["url"] for worker in response["workers"]]
+
+
 async def abort(args: Namespace, rollout_id: int) -> list[list[Sample]]:
     aborted_samples = []
 
@@ -393,14 +455,7 @@ async def abort(args: Namespace, rollout_id: int) -> list[list[Sample]]:
     assert not state.aborted
     state.aborted = True
 
-    if parse(sglang_router.__version__) <= parse("0.2.1"):
-        response = await get(f"http://{args.sglang_router_ip}:{args.sglang_router_port}/list_workers")
-        urls = response["urls"]
-    else:
-        response = await get(f"http://{args.sglang_router_ip}:{args.sglang_router_port}/workers")
-        urls = [worker["url"] for worker in response["workers"]]
-
-    await abort_servers_until_idle(urls)
+    await abort_servers_until_idle(await get_engine_worker_urls(args))
 
     # make sure all the pending tasks are finished
     count = 0

@@ -35,6 +35,7 @@ from slime.utils.logging_utils import configure_logger, init_tracking
 from slime.utils.metric_utils import compute_pass_rate, compute_rollout_step, compute_statistics, dict_add_prefix
 from slime.utils.misc import Box, group_by, load_function
 from slime.utils.rollout_dump_utils import AsyncRolloutDumper, RolloutDumpJob, load_rollout_dump, resolve_rollout_dump_load_path
+from slime.utils.early_stop import compute_early_stop_metrics
 from slime.utils.degeneration import (
     degeneration_signal_from_metadata,
     detect_degenerate_response,
@@ -44,6 +45,7 @@ from slime.utils.rollout_staleness import (
     resolve_effective_max_staleness,
     rollout_weight_staleness_gaps,
 )
+from slime.utils.score_centering import requested_topk
 from slime.utils.types import Sample
 
 from ..utils.metric_utils import has_repetition
@@ -61,6 +63,8 @@ _ROLLOUT_DATA_TENSOR_DTYPES = {
     "rollout_log_probs": torch.float32,
     "rollout_top_p_token_ids": torch.int32,
     "rollout_top_p_token_offsets": torch.int32,
+    "rollout_topk_ids": torch.int32,
+    "rollout_topk_log_probs": torch.float32,
     "teacher_log_probs": torch.float32,
     "rollout_routed_experts": None,
 }
@@ -722,9 +726,10 @@ class RolloutManager:
             # set the same rollout_id on every sibling so the loss reducer counts
             # the rollout once instead of N times.
             _validate_rollout_id_annotated(data)
-            # flatten the data if it is a list of lists
-            while isinstance(data[0], list):
-                data = list(itertools.chain.from_iterable(data))
+            # Flatten nested lists at any position: a group can mix single samples with
+            # multi-sample units (an agent attempt returned as a list), and checking only the
+            # first entry left later lists unflattened.
+            data = flatten_samples(data)
 
         return data, metrics
 
@@ -857,6 +862,14 @@ class RolloutManager:
         if samples[0].rollout_log_probs is not None:
             train_data["rollout_log_probs"] = [sample.rollout_log_probs for sample in samples]
 
+        # Score centering: sampler top-k per response token. Samples whose generator did not ship it
+        # (e.g. the SWE attempt service) get missing rows, so the correction is a no-op on them.
+        score_centering_k = requested_topk(self.args)
+        if score_centering_k is not None:
+            topk_per_sample = [sample.rollout_topk(score_centering_k) for sample in samples]
+            train_data["rollout_topk_ids"] = [topk[0] for topk in topk_per_sample]
+            train_data["rollout_topk_log_probs"] = [topk[1] for topk in topk_per_sample]
+
         if samples[0].rollout_top_p_token_ids is not None:
             for sample in samples:
                 assert sample.rollout_top_p_token_ids is not None
@@ -941,6 +954,8 @@ class RolloutManager:
                 "rollout_log_probs",
                 "rollout_top_p_token_ids",
                 "rollout_top_p_token_offsets",
+                "rollout_topk_ids",
+                "rollout_topk_log_probs",
                 "rollout_routed_experts",
                 "prompt",
                 "teacher_log_probs",
@@ -967,6 +982,22 @@ class RolloutManager:
             else:
                 raise ValueError(f"Unsupported rollout data transport: {transport!r}")
         return rollout_data_refs
+
+
+def flatten_samples(data) -> list[Sample]:
+    """Every Sample of an arbitrarily nested list, in order."""
+    out: list[Sample] = []
+    end = object()
+    stack = [iter(data)]
+    while stack:
+        item = next(stack[-1], end)
+        if item is end:
+            stack.pop()
+        elif isinstance(item, list):
+            stack.append(iter(item))
+        else:
+            out.append(item)
+    return out
 
 
 def _validate_rollout_id_annotated(node, depth=0):
@@ -1643,6 +1674,7 @@ def compute_metrics_from_samples(args, samples):
         [int(signal.reason in {"top_char_fraction", "max_char_run"}) for signal in degeneration_signals]
     ).item()
     log_dict["truncated_ratio"] = np.mean([int(s.status == Sample.Status.TRUNCATED) for s in samples]).item()
+    log_dict |= compute_early_stop_metrics(samples, getattr(args, "rollout_early_stop_metric_keys", None) or ())
     return log_dict
 
 

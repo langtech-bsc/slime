@@ -51,6 +51,26 @@ def get_rollout_top_p_logprob_kwargs(args: Namespace, batch: dict[str, Any]) -> 
     }
 
 
+ROLLOUT_SCORE_CENTERING_KEYS = (
+    "rollout_topk_ids",
+    "rollout_topk_log_probs",
+)
+
+
+def get_score_centering_logprob_kwargs(args: Namespace, batch: dict[str, Any]) -> dict[str, Any]:
+    """Sampler top-k payload for the score-centering term; empty unless ``--score-centering``."""
+    if not getattr(args, "score_centering", False):
+        return {}
+    topk_ids = batch.get("rollout_topk_ids")
+    topk_log_probs = batch.get("rollout_topk_log_probs")
+    if topk_ids is None or topk_log_probs is None:
+        raise ValueError("--score-centering requires rollout_topk_ids and rollout_topk_log_probs in the batch.")
+    return {
+        "score_centering_topk_ids": topk_ids,
+        "score_centering_topk_log_probs": topk_log_probs,
+    }
+
+
 def get_responses(
     logits: torch.Tensor,
     *,
@@ -234,13 +254,21 @@ def _build_shifted_tokens(
     total_lengths: list[int],
     response_lengths: list[int],
     allgather_cp: bool,
+    *,
+    dtype: torch.dtype = torch.long,
+    fill: float = 0,
 ) -> torch.Tensor:
-    """Build shifted target tokens for the full packed/padded logits."""
+    """Build shifted target tokens for the full packed/padded logits.
+
+    ``unconcat_tokens`` entries are ``[total_length, *trailing]``; ``dtype``/``fill`` let the same
+    layout carry per-position payloads (e.g. the sampler's top-k) instead of token ids.
+    """
     cp_size = mpu.get_context_parallel_world_size()
+    trailing = tuple(unconcat_tokens[0].shape[1:]) if unconcat_tokens else ()
 
     # --- zigzag CP: completely different layout ---
     if cp_size > 1 and not allgather_cp:
-        full_tokens = torch.zeros(T, dtype=torch.long, device=device)
+        full_tokens = torch.full((T, *trailing), fill, dtype=dtype, device=device)
         end = 0
         for tokens, total_length, response_length in zip(
             unconcat_tokens, total_lengths, response_lengths, strict=False
@@ -257,7 +285,7 @@ def _build_shifted_tokens(
 
     # --- cp1 and allgather-CP both build global shifted tokens the same way ---
     T_global = sum(total_lengths) if allgather_cp else T
-    full_tokens = torch.zeros(T_global, dtype=torch.long, device=device)
+    full_tokens = torch.full((T_global, *trailing), fill, dtype=dtype, device=device)
 
     offset = 0
     for tokens, total_length in zip(unconcat_tokens, total_lengths, strict=False):
@@ -271,13 +299,42 @@ def _build_shifted_tokens(
         chunk_end = chunk_start + T
         if chunk_end <= T_global:
             return full_tokens[chunk_start:chunk_end].contiguous()
-        local = torch.zeros(T, dtype=torch.long, device=device)
+        local = torch.full((T, *trailing), fill, dtype=dtype, device=device)
         valid = T_global - chunk_start
         if valid > 0:
             local[:valid] = full_tokens[chunk_start:]
         return local
 
     return full_tokens
+
+
+def _score_centering_position_payload(
+    unconcat_tokens: list[torch.Tensor],
+    total_lengths: list[int],
+    response_lengths: list[int],
+    topk_ids: list[torch.Tensor],
+    topk_log_probs: list[torch.Tensor],
+    device: torch.device,
+) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    """Per-sample ``[total_length, K]`` payloads: row p holds the sampler's top-k for token p (prompt rows empty).
+
+    Laid out like ``unconcat_tokens`` so ``_build_shifted_tokens`` places row p on the logits row that predicts p.
+    """
+    ids_out, logp_out = [], []
+    for ids, logp, total_length, response_length in zip(
+        topk_ids, topk_log_probs, total_lengths, response_lengths, strict=True
+    ):
+        ids = ids.to(device=device, dtype=torch.long, non_blocking=True)
+        logp = logp.to(device=device, dtype=torch.float32, non_blocking=True)
+        if ids.size(0) != response_length or logp.shape != ids.shape:
+            raise ValueError(
+                f"score-centering top-k rows {tuple(ids.shape)}/{tuple(logp.shape)} != response_length {response_length}"
+            )
+        prompt_length = total_length - response_length
+        k = ids.size(-1)
+        ids_out.append(torch.cat([ids.new_zeros((prompt_length, k)), ids], dim=0))
+        logp_out.append(torch.cat([logp.new_full((prompt_length, k), float("-inf")), logp], dim=0))
+    return ids_out, logp_out
 
 
 def _fill_topp_mask_rows(
@@ -478,8 +535,13 @@ def get_log_probs_and_entropy(
     non_loss_data: bool = True,
     top_p_token_ids: list[list[int]] | None = None,
     top_p_token_offsets: list[list[int]] | None = None,
+    score_centering_topk_ids: list[torch.Tensor] | None = None,
+    score_centering_topk_log_probs: list[torch.Tensor] | None = None,
 ) -> dict[str, list[torch.Tensor]]:
     """Compute per-token log-probabilities (and optionally entropy) on responses.
+
+    With ``score_centering_topk_*`` (per-sample ``[response_length, K]`` sampler top-k) it also returns
+    ``score_centering_term`` (differentiable) and detached diagnostics per response token.
 
     Computes on the **full** logits ``[T, V]`` tensor at once (instead of
     per-sample slicing) so backward traverses ``[T, V]`` only once, then
@@ -493,8 +555,15 @@ def get_log_probs_and_entropy(
 
     if chunked_lm_head.enabled():
         # `logits` is actually the final hidden states [1, T, H]; see chunked_lm_head.py.
-        if with_entropy or top_p_token_ids is not None or top_p_token_offsets is not None:
-            raise NotImplementedError("THC_CHUNKED_LM_HEAD supports neither entropy nor rollout top-p replay")
+        if (
+            with_entropy
+            or top_p_token_ids is not None
+            or top_p_token_offsets is not None
+            or score_centering_topk_ids is not None
+        ):
+            raise NotImplementedError(
+                "THC_CHUNKED_LM_HEAD supports neither entropy, rollout top-p replay nor score centering"
+            )
         hidden = logits.squeeze(0)
         T, device = hidden.size(0), hidden.device
         full_tokens = _build_shifted_tokens(
@@ -549,14 +618,43 @@ def get_log_probs_and_entropy(
             args.allgather_cp,
         )
 
+    # --- score centering: sampler top-k laid out on the logits rows that predict each token ---
+    score_centering_inputs = None
+    if score_centering_topk_ids is not None:
+        pos_ids, pos_logp = _score_centering_position_payload(
+            unconcat_tokens,
+            total_lengths,
+            response_lengths,
+            score_centering_topk_ids,
+            score_centering_topk_log_probs,
+            device,
+        )
+        score_centering_inputs = (
+            _build_shifted_tokens(
+                T, device, pos_ids, total_lengths, response_lengths, args.allgather_cp, dtype=torch.long, fill=0
+            ),
+            _build_shifted_tokens(
+                T,
+                device,
+                pos_logp,
+                total_lengths,
+                response_lengths,
+                args.allgather_cp,
+                dtype=torch.float32,
+                fill=float("-inf"),
+            ),
+            mpu.get_tensor_model_parallel_rank() * logits.size(-1),
+        )
+
     # --- compute on full [T,V] logits at once via calculate_log_probs_and_entropy ---
-    log_prob_full, entropy_full = calculate_log_probs_and_entropy(
+    log_prob_full, entropy_full, score_centering_out = calculate_log_probs_and_entropy(
         logits,
         full_tokens,
         tp_group,
         with_entropy=with_entropy,
         chunk_size=chunk_size,
         log_prob_keep_mask=top_p_keep_mask,
+        score_centering=score_centering_inputs,
     )
     log_prob_full = log_prob_full.squeeze(-1)  # [T, 1] -> [T]
 
@@ -572,6 +670,15 @@ def get_log_probs_and_entropy(
     res = {"log_probs": log_probs_list}
     if with_entropy:
         res["entropy"] = entropy_list
+    if score_centering_out is not None:
+        sc_term_full, sc_stats = score_centering_out
+        res["score_centering_term"], _ = _extract_per_sample(
+            sc_term_full, None, total_lengths, response_lengths, args.allgather_cp
+        )
+        for name in ("valid", "rho", "sampler_head_mass", "trainer_head_mass"):
+            res[f"score_centering_{name}"], _ = _extract_per_sample(
+                sc_stats[name].float(), None, total_lengths, response_lengths, args.allgather_cp
+            )
     if getattr(args, "save_debug_train_data", None) is not None and not args.allgather_cp:
         # Diagnostic only: log of the probability mass inside the sampler's top-k, per response token.
         topk_full = _thc_topk_logmass(logits, tp_group, int(getattr(args, "rollout_top_k", 0) or 20))
@@ -1013,6 +1120,7 @@ def policy_loss_function(
         response_lengths=response_lengths,
         with_entropy=with_entropy,
         **get_rollout_top_p_logprob_kwargs(args, batch),
+        **get_score_centering_logprob_kwargs(args, batch),
     )
 
     log_probs = log_probs_and_entropy["log_probs"]
@@ -1121,6 +1229,25 @@ def policy_loss_function(
             args.calculate_per_token_loss,
         )
 
+    # Score centering (Marek & Ryabinin 2026): L = L_base + A * C, C = sum_head sg[q - rho p] log p.
+    # Added after the TIS step so the IS weights and rejections shape only the base term; the loss
+    # masks (including any rejection masks) still apply to it through the reducer.
+    score_centering_metrics = {}
+    if "score_centering_term" in log_probs_and_entropy:
+        sc_term = torch.cat(log_probs_and_entropy["score_centering_term"], dim=0)
+        pg_loss = pg_loss + args.score_centering_coef * advantages * sc_term
+        score_centering_metrics = {
+            "score_centering_coverage": torch.cat(log_probs_and_entropy["score_centering_valid"], dim=0),
+            "score_centering_rho": torch.cat(log_probs_and_entropy["score_centering_rho"], dim=0),
+            "score_centering_sampler_head_mass": torch.cat(
+                log_probs_and_entropy["score_centering_sampler_head_mass"], dim=0
+            ),
+            "score_centering_trainer_head_mass": torch.cat(
+                log_probs_and_entropy["score_centering_trainer_head_mass"], dim=0
+            ),
+            "score_centering_term": sc_term.detach(),
+        }
+
     # Determine pg_loss reducer: use custom if specified, otherwise default
     if getattr(args, "custom_pg_loss_reducer_function_path", None) is not None:
         custom_pg_loss_reducer_func = load_function(args.custom_pg_loss_reducer_function_path)
@@ -1192,6 +1319,9 @@ def policy_loss_function(
         for metric_key, metric_value in tis_metrics.items():
             key_name = f"{metric_key}"
             reported_loss[key_name] = sum_of_sample_mean_for_mismatch_metrics(metric_value)
+
+    for metric_key, metric_value in score_centering_metrics.items():
+        reported_loss[metric_key] = sum_of_sample_mean(metric_value).clone().detach()
 
     if args.use_opsm:
         reported_loss["opsm_clipfrac"] = opsm_clipfrac

@@ -55,6 +55,7 @@ from slime.rollout.rm_hub import async_rm, batched_async_rm
 from slime.rollout.sglang_rollout import GenerateState, generate_sample_only
 from slime.utils.async_utils import run
 from slime.utils.http_utils import get_rollout_num_engines
+from slime.utils.misc import load_function
 from slime.utils.rollout_pipeline_wandb import RolloutPipelineWandbMonitor
 from slime.utils.trace_utils import trace_span
 from slime.utils.types import Sample
@@ -952,11 +953,18 @@ async def _generate_rollout_async(args, rollout_id: int, data_buffer) -> Rollout
     target_version = group_age_target_version(args, rollout_id)
     stale_dropped = 0
 
+    group_hook = _completed_group_hook(args)
     while len(collected) < target:
         # Pull whatever's done.
         drained = 0
         for gid, group in worker.get_completed_groups():
             drained += 1
+            if group_hook is not None:
+                # Every rewarded group, flat or stale included; must never stop the rollout.
+                try:
+                    group_hook(args, group)
+                except Exception:
+                    logger.exception("completed-group hook failed (rollout continues)")
             # The flat check comes first: a group that is both flat and too old counts
             # against the flat budget.
             if flat_dropped < flat_drop_budget and is_flat_group(args, group):
@@ -1144,6 +1152,23 @@ def group_too_old(args, group: list[Sample | list[Sample]], target_version: int 
         return False
     start = group_start_weight_version(group)
     return start is not None and target_version - start > args.group_max_age_steps
+
+
+_GROUP_HOOK_CACHE: dict[str, object] = {}
+
+
+def _completed_group_hook(args):
+    """--completed-group-hook-path, loaded once; None when unset or unloadable."""
+    path = getattr(args, "completed_group_hook_path", None)
+    if not path:
+        return None
+    if path not in _GROUP_HOOK_CACHE:
+        try:
+            _GROUP_HOOK_CACHE[path] = load_function(path)
+        except Exception:
+            logger.exception("cannot load --completed-group-hook-path %s; continuing without it", path)
+            _GROUP_HOOK_CACHE[path] = None
+    return _GROUP_HOOK_CACHE[path]
 
 
 def is_flat_group(args, group: list[Sample | list[Sample]], tol: float = 1e-6) -> bool:

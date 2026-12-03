@@ -678,6 +678,16 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--completed-group-hook-path",
+                type=str,
+                default=None,
+                help=(
+                    "Fully-async rollout only: function(args, group) called on every rewarded group as it "
+                    "completes, before the flat-group and stale-group drops (e.g. to export per-prompt "
+                    "rewards). Exceptions are logged and never stop the rollout."
+                ),
+            )
+            parser.add_argument(
                 "--sglang-pause-generation-mode",
                 choices=["abort", "retract", "in_place"],
                 default="abort",
@@ -1380,6 +1390,34 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 type=str,
                 default=None,
                 help="Path to the custom TIS/RS function (e.g., examples/train_infer_mismatch_helper/mis.py:compute_mis_weights_with_cp).",
+            )
+            parser.add_argument(
+                "--score-centering",
+                action="store_true",
+                default=False,
+                help=(
+                    "Score centering (Marek & Ryabinin 2026, arXiv 2609.20807): subtract the sampler's expected "
+                    "score from each sampled token's score so stale or numerically different rollouts do not add "
+                    "a drift term. Adds loss term A * sum_topk sg[q - rho*p] * log p after the TIS step. Needs the "
+                    "rollout engine to return the sampler's top-k log-probs (SGLang top_logprobs_num) and "
+                    "temperature-1 sampling without top-p/top-k/min-p. Off by default. Can also be set in "
+                    "--custom-config-path as `score_centering: true`."
+                ),
+            )
+            parser.add_argument(
+                "--score-centering-topk",
+                type=int,
+                default=32,
+                help=(
+                    "Sampler top-k kept per generated token for score centering. The paper reports k=32 matches "
+                    "k=128 and the full vocabulary. Rollout storage is 8*k bytes per response token."
+                ),
+            )
+            parser.add_argument(
+                "--score-centering-coef",
+                type=float,
+                default=1.0,
+                help="Scale of the score-centering loss term (1.0 is the paper's loss).",
             )
             parser.add_argument(
                 "--custom-pg-loss-reducer-function-path",
@@ -2100,6 +2138,33 @@ def _validate_update_weight_args(args) -> None:
             )
 
 
+def _validate_score_centering(args) -> None:
+    """Score centering needs the sampler's true distribution: temperature-1 sampling with no truncation."""
+    if not getattr(args, "score_centering", False):
+        return
+    assert int(args.score_centering_topk) >= 1, "--score-centering-topk must be >= 1."
+    assert float(args.score_centering_coef) == float(args.score_centering_coef), "--score-centering-coef is NaN."
+    problems = []
+    if args.rollout_temperature != 1.0:
+        problems.append(f"rollout_temperature={args.rollout_temperature} (need 1.0)")
+    if args.rollout_top_p != 1.0:
+        problems.append(f"rollout_top_p={args.rollout_top_p} (need 1.0)")
+    if args.rollout_top_k not in (-1, 0, None):
+        problems.append(f"rollout_top_k={args.rollout_top_k} (need -1)")
+    if getattr(args, "rollout_min_p", 0.0):
+        problems.append(f"rollout_min_p={args.rollout_min_p} (need 0)")
+    if getattr(args, "rollout_presence_penalty", 0.0):
+        problems.append(f"rollout_presence_penalty={args.rollout_presence_penalty} (need 0)")
+    if getattr(args, "rollout_repetition_penalty", 1.0) != 1.0:
+        problems.append(f"rollout_repetition_penalty={args.rollout_repetition_penalty} (need 1)")
+    if problems:
+        raise ValueError(
+            "--score-centering assumes the logged SGLang log-probs are the sampling distribution: "
+            + ", ".join(problems)
+            + "."
+        )
+
+
 def slime_validate_args(args):
     args.eval_datasets = _resolve_eval_datasets(args)
 
@@ -2343,6 +2408,8 @@ def slime_validate_args(args):
             if hasattr(args, k):
                 logger.info(f"Warning: Argument {k} is already set to {getattr(args, k)}, will override with {v}.")
             setattr(args, k, v)
+
+    _validate_score_centering(args)
 
     if args.eval_max_context_len is None:
         logger.info(

@@ -22,6 +22,7 @@ from slime.utils.data import Dataset
 from slime.utils.eval_config import EvalDatasetConfig
 from slime.utils.http_utils import get, get_rollout_num_engines, post
 from slime.utils.misc import SingletonMeta, load_function
+from slime.utils.score_centering import requested_topk, topk_from_output_top_logprobs
 from slime.utils.processing_utils import (
     build_processor_kwargs,
     encode_image_for_rollout_engine,
@@ -241,6 +242,10 @@ async def generate(args: Namespace, sample: Sample, sampling_params: dict[str, A
     if args.use_rollout_routing_replay:
         payload["return_routed_experts"] = True
 
+    score_centering_k = requested_topk(args)
+    if score_centering_k is not None:
+        payload["top_logprobs_num"] = score_centering_k
+
     images = sample.multimodal_inputs.get("images") if sample.multimodal_inputs else None
     if images:
         payload["image_data"] = [encode_image_for_rollout_engine(image) for image in images]
@@ -271,6 +276,15 @@ async def generate(args: Namespace, sample: Sample, sampling_params: dict[str, A
     else:
         new_response_tokens, new_response_log_probs = [], []
 
+    new_topk = None
+    if score_centering_k is not None and new_response_tokens:
+        new_topk = topk_from_output_top_logprobs(output["meta_info"].get("output_top_logprobs"), score_centering_k)
+        if new_topk[0].size(0) != len(new_response_tokens):
+            raise ValueError(
+                f"SGLang returned {new_topk[0].size(0)} output_top_logprobs rows for "
+                f"{len(new_response_tokens)} tokens (sample index={sample.index})."
+            )
+
     sample.append_response_tokens(
         args,
         tokens=new_response_tokens,
@@ -278,6 +292,7 @@ async def generate(args: Namespace, sample: Sample, sampling_params: dict[str, A
         trainable=True,
         meta_info=output["meta_info"],
         text=output["text"],
+        topk=new_topk,
     )
 
     if rollout_max_response_len is not None and sample.response_length > rollout_max_response_len:

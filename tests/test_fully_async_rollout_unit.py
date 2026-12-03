@@ -833,6 +833,56 @@ def test_collector_replaces_too_old_groups_to_fill_the_step(monkeypatch):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("broken", [False, True])
+def test_completed_group_hook_sees_every_group_before_drops(monkeypatch, broken):
+    """--completed-group-hook-path gets flat and stale groups too (they are dropped afterwards);
+    a failing hook is logged and never stops the rollout."""
+    from types import SimpleNamespace
+
+    from slime.rollout import fully_async_rollout
+
+    batches = [
+        [(1, _versioned_group(1)), (2, _versioned_group(3))],
+        [(3, _versioned_group(1, reward=1.0)), (4, _versioned_group(2))],
+        [(5, _versioned_group(4))],
+    ]
+
+    class _Worker:
+        def get_completed_groups(self):
+            return batches.pop(0) if batches else []
+
+        def queue_size(self):
+            return 0
+
+        def collect_metrics(self):
+            return {}
+
+    seen = []
+
+    def hook(args, group):
+        seen.append(fully_async_rollout.group_start_weight_version(group))
+        if broken:
+            raise RuntimeError("hook bug")
+
+    monkeypatch.setattr(fully_async_rollout, "_get_global_worker", lambda args, data_buffer: _Worker())
+    monkeypatch.setattr(fully_async_rollout, "load_function", lambda path: hook)
+    fully_async_rollout._GROUP_HOOK_CACHE.clear()
+    args = SimpleNamespace(
+        rollout_global_dataset=True,
+        rollout_batch_size=3,
+        group_max_age_steps=2,
+        group_age_trainer_version_offset=1,
+        flat_group_drop_max_frac=0.5,
+        reward_key=None,
+        completed_group_hook_path="tests.fake.hook",
+    )
+    out = asyncio.run(fully_async_rollout._generate_rollout_async(args, 3, data_buffer=None))
+    assert sorted(seen) == [1, 1, 2, 3, 4]  # all five groups, including the stale and the flat one
+    assert len(out.samples) == 3
+    fully_async_rollout._GROUP_HOOK_CACHE.clear()
+
+
+@pytest.mark.unit
 def test_dispatch_weight_version_stamp_is_the_group_version():
     """in_place pause: SGLang reports the version a request ended with, so the dispatch stamp
     (first one kept across resumes) is the group's start version."""

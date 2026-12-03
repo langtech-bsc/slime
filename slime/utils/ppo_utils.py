@@ -690,10 +690,23 @@ def chunked_gae(
 
 
 def calculate_log_probs_and_entropy(
-    logits, tokens, tp_group, with_entropy: bool = False, chunk_size: int = -1, log_prob_keep_mask=None
+    logits,
+    tokens,
+    tp_group,
+    with_entropy: bool = False,
+    chunk_size: int = -1,
+    log_prob_keep_mask=None,
+    score_centering=None,
 ):
+    """Per-row log-prob of ``tokens`` (and optionally entropy) over vocab-parallel ``logits [T, V_local]``.
+
+    ``score_centering`` is ``None`` or ``(topk_ids [T, K], sampler_logp [T, K], vocab_start)``; when given,
+    the per-row score-centering term and its diagnostics are returned as the third value.  The term is
+    computed on the same row chunks as the log-prob so autograd merges both gradients per chunk.
+    """
     logits = logits.contiguous()
     entropy = None
+    sc_out = None
     if logits.size(0) != 0:
         if chunk_size > 0:
             num_chunks = (logits.size(0) - 1) // chunk_size + 1
@@ -716,14 +729,29 @@ def calculate_log_probs_and_entropy(
                 log_probs.append(log_prob)
             log_prob = torch.cat(log_probs, dim=0)
         else:
+            logits_chunks = (logits,)
             if with_entropy:
                 entropy_input = logits.clone()
                 entropy = compute_entropy_from_logits(entropy_input, tp_group)
 
             log_prob = compute_log_probs(logits.clone(), tokens, tp_group, keep_mask=log_prob_keep_mask)
+
+        if score_centering is not None:
+            from slime.utils.score_centering import chunked_score_centering_terms
+
+            topk_ids, sampler_logp, vocab_start = score_centering
+            sc_out = chunked_score_centering_terms(
+                logits_chunks, topk_ids, sampler_logp, group=tp_group, vocab_start=vocab_start
+            )
     else:
         log_prob = logits.new_zeros((0,))
         if with_entropy:
             entropy = logits.new_zeros((0,))
+        if score_centering is not None:
+            empty = logits.new_zeros((0,))
+            sc_out = (
+                empty,
+                {"valid": empty.bool(), "rho": empty, "sampler_head_mass": empty, "trainer_head_mass": empty},
+            )
 
-    return log_prob, entropy
+    return log_prob, entropy, sc_out

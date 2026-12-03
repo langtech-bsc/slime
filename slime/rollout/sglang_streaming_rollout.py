@@ -54,6 +54,7 @@ from slime.utils.early_stop import (
     response_tokens_of,
 )
 from slime.utils.processing_utils import encode_image_for_rollout_engine
+from slime.utils.score_centering import requested_topk, topk_from_output_top_logprobs
 from slime.utils.trace_utils import build_sglang_meta_trace_attrs, trace_span
 from slime.utils.types import Sample
 
@@ -141,6 +142,10 @@ async def generate_streaming(
     if args.use_rollout_routing_replay:
         payload["return_routed_experts"] = True
 
+    score_centering_k = requested_topk(args)
+    if score_centering_k is not None:
+        payload["top_logprobs_num"] = score_centering_k
+
     images = sample.multimodal_inputs.get("images") if sample.multimodal_inputs else None
     if images:
         payload["image_data"] = [encode_image_for_rollout_engine(image) for image in images]
@@ -197,11 +202,14 @@ async def generate_streaming(
                 chunk_text = chunk.get("text", "")
                 logprob_items = meta.get("output_token_logprobs") or []
 
+                top_items = meta.get("output_top_logprobs") or []
                 if meta.get(DELTA_STREAM_MARKER):
                     new_items = logprob_items
+                    new_top_items = top_items
                     text_delta = chunk_text
                 else:
                     new_items = logprob_items[applied_tokens:]
+                    new_top_items = top_items[applied_tokens:]
                     if chunk_text.startswith(call_text):
                         text_delta = chunk_text[len(call_text) :]
                     else:
@@ -209,6 +217,15 @@ async def generate_streaming(
                     call_text = chunk_text
 
                 finished = bool(meta.get("finish_reason"))
+                new_topk = None
+                if score_centering_k is not None and new_items:
+                    if len(new_top_items) != len(new_items):
+                        raise ValueError(
+                            f"SGLang stream returned {len(new_top_items)} output_top_logprobs rows for "
+                            f"{len(new_items)} tokens (sample index={sample.index}); is the delta-stream patch "
+                            "(RL_SGLANG_DELTA_STREAM) handling output_top_logprobs?"
+                        )
+                    new_topk = topk_from_output_top_logprobs(new_top_items, score_centering_k)
                 sample.append_response_tokens(
                     args,
                     tokens=[item[1] for item in new_items],
@@ -217,6 +234,7 @@ async def generate_streaming(
                     meta_info=meta,
                     text=text_delta,
                     update_terminal_info=finished,
+                    topk=new_topk,
                 )
                 if text_delta is None:
                     sample.response = base_response + chunk_text

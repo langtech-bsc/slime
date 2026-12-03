@@ -36,7 +36,12 @@ from slime.utils.memory_utils import clear_memory
 from .checkpoint import load_checkpoint, save_checkpoint
 from .cp_utils import reduce_train_step_metrics
 from .data import DataIterator, get_batch
-from .loss import ROLLOUT_TOP_P_TOKEN_KEYS, get_rollout_top_p_logprob_kwargs, loss_function
+from .loss import (
+    ROLLOUT_SCORE_CENTERING_KEYS,
+    ROLLOUT_TOP_P_TOKEN_KEYS,
+    get_rollout_top_p_logprob_kwargs,
+    loss_function,
+)
 from .model_provider import get_model_provider_func
 
 logger = logging.getLogger(__name__)
@@ -548,6 +553,7 @@ def train_one_step(
                     "rollout_log_probs",
                     "teacher_log_probs",
                     "rollout_mask_sums",
+                    *(ROLLOUT_SCORE_CENTERING_KEYS if getattr(args, "score_centering", False) else ()),
                 ],
             ),
             args.data_pad_size_multiplier,

@@ -45,6 +45,7 @@ from slime.utils.rollout_staleness import (
     resolve_effective_max_staleness,
     rollout_weight_staleness_gaps,
 )
+from slime.utils.score_centering import requested_topk
 from slime.utils.types import Sample
 
 from ..utils.metric_utils import has_repetition
@@ -62,6 +63,8 @@ _ROLLOUT_DATA_TENSOR_DTYPES = {
     "rollout_log_probs": torch.float32,
     "rollout_top_p_token_ids": torch.int32,
     "rollout_top_p_token_offsets": torch.int32,
+    "rollout_topk_ids": torch.int32,
+    "rollout_topk_log_probs": torch.float32,
     "teacher_log_probs": torch.float32,
     "rollout_routed_experts": None,
 }
@@ -859,6 +862,14 @@ class RolloutManager:
         if samples[0].rollout_log_probs is not None:
             train_data["rollout_log_probs"] = [sample.rollout_log_probs for sample in samples]
 
+        # Score centering: sampler top-k per response token. Samples whose generator did not ship it
+        # (e.g. the SWE attempt service) get missing rows, so the correction is a no-op on them.
+        score_centering_k = requested_topk(self.args)
+        if score_centering_k is not None:
+            topk_per_sample = [sample.rollout_topk(score_centering_k) for sample in samples]
+            train_data["rollout_topk_ids"] = [topk[0] for topk in topk_per_sample]
+            train_data["rollout_topk_log_probs"] = [topk[1] for topk in topk_per_sample]
+
         if samples[0].rollout_top_p_token_ids is not None:
             for sample in samples:
                 assert sample.rollout_top_p_token_ids is not None
@@ -943,6 +954,8 @@ class RolloutManager:
                 "rollout_log_probs",
                 "rollout_top_p_token_ids",
                 "rollout_top_p_token_offsets",
+                "rollout_topk_ids",
+                "rollout_topk_log_probs",
                 "rollout_routed_experts",
                 "prompt",
                 "teacher_log_probs",
